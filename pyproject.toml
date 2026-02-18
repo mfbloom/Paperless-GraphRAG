@@ -1,0 +1,39 @@
+[project]
+name = "graphrag"
+version = "0.1.0"
+description = "GraphRAG for Paperless-ngx documents using Neo4j and Ollama"
+requires-python = ">=3.11"
+dependencies = [
+    "neo4j>=5.0",
+    "httpx>=0.27",
+    "spacy>=3.7",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic-settings>=2.7",
+    "tiktoken>=0.7",
+    "typer>=0.12",
+    "rich>=13.0",
+    "python-dotenv>=1.0",
+    "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+]
+
+[project.scripts]
+graphrag-server = "graphrag.api.server:main"
+graphrag-index = "graphrag.scripts.index:app"
+graphrag-setup = "graphrag.scripts.setup_neo4j:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/graphrag"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
