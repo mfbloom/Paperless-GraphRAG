@@ -142,3 +142,18 @@ class PaperlessClient:
     def get_document_count(self) -> int:
         data = self._get("/api/documents/", {"page_size": 1})
         return data.get("count", 0)
+
+    def download_pdf(self, doc_id: int) -> bytes:
+        """Download the original document file. Returns raw bytes (PDF or image)."""
+        url = f"{self._base}/api/documents/{doc_id}/download/"
+        # Use only the auth header — no Accept override. Paperless returns the
+        # file in its stored format; forcing application/pdf causes a 406.
+        headers = {"Authorization": f"Token {settings.paperless_token}"}
+        with httpx.Client(
+            headers=headers,
+            timeout=120,
+            follow_redirects=True,
+        ) as client:
+            response = client.get(url)
+            response.raise_for_status()
+            return response.content

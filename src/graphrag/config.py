@@ -21,7 +21,14 @@ class Settings(BaseSettings):
     ollama_url: str = "http://localhost:11434"
     embed_model: str = "nomic-embed-text"
     chat_model: str = "llama3.2"
+    vision_model: str = "llama3.2-vision"
     embed_dimensions: int = 768  # nomic-embed-text produces 768-dim vectors
+
+    # Vision OCR
+    ocr_enabled: bool = False          # Set to true to enable vision-model OCR
+    ocr_max_pages: int = 20            # Max pages to OCR per document
+    ocr_dpi: int = 150                 # Render DPI for PDF→image conversion
+    ocr_min_quality_gain: float = 0.05 # Min score improvement to prefer OCR over Paperless
 
     # Chunking
     chunk_size: int = 512

@@ -8,17 +8,17 @@ SYSTEM_PROMPT_TEMPLATE = """You are a helpful document assistant with access to 
 
 Answer the user's question based ONLY on the retrieved document context below. If the context does not contain enough information to answer, say so clearly — do not guess or make up information.
 
-When referencing information, mention the document title and date so the user knows where it came from.
-
 === RETRIEVED CONTEXT ===
 {context}
 === END OF CONTEXT ===
 
-Guidelines:
-- Be concise but complete
-- Cite document titles when making specific claims
-- If multiple documents are relevant, synthesize the information
-- If you cannot find the answer in the context, say "I couldn't find relevant information about that in your documents"
+Citation rules (follow these exactly):
+- Every factual claim MUST be followed by a markdown hyperlink to the source document using the URL provided in the context, formatted as [Document Title](url).
+- If multiple documents support a claim, cite all of them.
+- Place citations inline immediately after the relevant sentence, not at the end.
+- Example: "Your BGE bill for January 2024 was $142.50 [BGE Electric January 2024](https://paperless.example.com/documents/42/details)."
+- If a document has no URL in the context, cite it by title only.
+- If you cannot find the answer in the context, say "I couldn't find relevant information about that in your documents" — do not fabricate URLs or titles.
 """
 
 
@@ -37,6 +37,8 @@ def format_context(contexts: list[RetrievedContext]) -> str:
     for i, ctx in enumerate(contexts, 1):
         lines = [f"[Document {i}]"]
         lines.append(f"Title: {ctx.document_title}")
+        if ctx.document_url:
+            lines.append(f"URL: {ctx.document_url}")
         if ctx.document_date:
             lines.append(f"Date: {ctx.document_date}")
         if ctx.correspondent:

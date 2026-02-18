@@ -101,7 +101,7 @@ def compute_related_documents(min_shared_entities: int = 3) -> int:
     with get_session() as session:
         result = session.run("""
             MATCH (d1:Document)-[:MENTIONS]->(e:Entity)<-[:MENTIONS]-(d2:Document)
-            WHERE id(d1) < id(d2)
+            WHERE elementId(d1) < elementId(d2)
             WITH d1, d2, count(e) AS shared
             WHERE shared >= $min_shared
             MERGE (d1)-[r:RELATED_TO]-(d2)

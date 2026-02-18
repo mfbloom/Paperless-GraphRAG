@@ -15,6 +15,7 @@ class RetrievedContext:
     chunk_text: str
     document_title: str
     document_id: int
+    document_url: str
     document_date: str
     correspondent: str
     document_type: str
@@ -60,6 +61,7 @@ def retrieve(query: str, top_k: int | None = None) -> list[RetrievedContext]:
                 doc.paperless_id    AS doc_id,
                 doc.title           AS doc_title,
                 doc.created         AS doc_created,
+                doc.url             AS doc_url,
                 corr.name           AS correspondent,
                 dtype.name          AS document_type,
                 collect(DISTINCT {name: entity.name, type: entity.type}) AS entities,
@@ -91,6 +93,7 @@ def retrieve(query: str, top_k: int | None = None) -> list[RetrievedContext]:
                 chunk_text=chunk_text,
                 document_title=row["doc_title"] or "Unknown",
                 document_id=row["doc_id"] or 0,
+                document_url=row["doc_url"] or "",
                 document_date=row["doc_created"] or "",
                 correspondent=row["correspondent"] or "",
                 document_type=row["document_type"] or "",

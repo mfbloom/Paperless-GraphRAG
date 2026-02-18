@@ -17,10 +17,13 @@ from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 from rich.table import Table
 
+from graphrag.config import settings
 from graphrag.ingestion.paperless import PaperlessClient
 from graphrag.ingestion.chunker import chunk_text
 from graphrag.ingestion.embeddings import embed_texts
 from graphrag.ingestion.extractor import extract_entities
+from graphrag.ingestion.ocr import ocr_document
+from graphrag.ingestion.quality import select_best_text, text_quality_score
 from graphrag.neo4j_client import get_session, delete_document, compute_related_documents, close_driver
 
 app = typer.Typer(help="GraphRAG indexer for Paperless-ngx documents")
@@ -52,12 +55,35 @@ def _index_document(
     """
     try:
         doc = client.get_document(doc_id)
+        paperless_text = doc.content
 
-        if not doc.content.strip():
+        text = paperless_text
+        text_source = "paperless"
+        p_score = text_quality_score(paperless_text)
+        o_score: float | None = None
+
+        # --- Optional vision OCR ---
+        if settings.ocr_enabled:
+            try:
+                pdf_bytes = client.download_pdf(doc_id)
+                ocr_text = ocr_document(pdf_bytes)
+                if ocr_text.strip():
+                    text, text_source, p_score, o_score = select_best_text(
+                        paperless_text,
+                        ocr_text,
+                        min_gain=settings.ocr_min_quality_gain,
+                    )
+            except Exception as ocr_err:
+                # OCR failure is non-fatal; fall back to Paperless text
+                console.print(
+                    f"[yellow]  OCR failed for doc {doc_id}, using Paperless text: {ocr_err}[/yellow]"
+                )
+
+        if not text.strip():
             return "skipped:no_content"
 
         # Chunk the document
-        chunks = chunk_text(doc.content)
+        chunks = chunk_text(text)
         if not chunks:
             return "skipped:no_chunks"
 
@@ -65,7 +91,7 @@ def _index_document(
         embeddings = embed_texts(chunks)
 
         # Extract entities
-        entities = extract_entities(doc.content, doc.title)
+        entities = extract_entities(text, doc.title)
 
         # Resolve metadata
         tag_names = [tag_map.get(tid, f"tag:{tid}") for tid in doc.tag_ids]
@@ -73,7 +99,13 @@ def _index_document(
         doc_type = dtype_map.get(doc.document_type_id, "") if doc.document_type_id else ""
 
         # Write to Neo4j
-        _write_to_neo4j(doc, chunks, embeddings, entities, tag_names, correspondent, doc_type)
+        _write_to_neo4j(
+            doc, chunks, embeddings, entities,
+            tag_names, correspondent, doc_type,
+            text_source=text_source,
+            paperless_score=p_score,
+            ocr_score=o_score,
+        )
         return "indexed"
 
     except Exception as exc:
@@ -88,19 +120,31 @@ def _write_to_neo4j(
     tag_names: list[str],
     correspondent: str,
     doc_type: str,
+    text_source: str = "paperless",
+    paperless_score: float | None = None,
+    ocr_score: float | None = None,
 ) -> None:
     """Write document, chunks, entities, and relationships to Neo4j."""
     with get_session() as session:
         # Upsert Document node
+        doc_url = f"{settings.paperless_url.rstrip('/')}/documents/{doc.id}/details"
         session.run("""
             MERGE (d:Document {paperless_id: $pid})
             SET d.title = $title,
                 d.created = $created,
                 d.added = $added,
                 d.modified = $modified,
-                d.page_count = $page_count
+                d.page_count = $page_count,
+                d.url = $url,
+                d.text_source = $text_source,
+                d.paperless_quality = $paperless_score,
+                d.ocr_quality = $ocr_score
         """, pid=doc.id, title=doc.title, created=doc.created,
-             added=doc.added, modified=doc.modified, page_count=doc.page_count)
+             added=doc.added, modified=doc.modified, page_count=doc.page_count,
+             url=doc_url,
+             text_source=text_source,
+             paperless_score=paperless_score,
+             ocr_score=ocr_score)
 
         # Create Chunk nodes
         for i, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
