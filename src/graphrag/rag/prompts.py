@@ -64,4 +64,4 @@ def build_system_prompt(contexts: list[RetrievedContext]) -> str:
     if not contexts:
         return NO_CONTEXT_SYSTEM_PROMPT
     context_text = format_context(contexts)
-    return SYSTEM_PROMPT_TEMPLATE.format(context=context_text)
+    return SYSTEM_PROMPT_TEMPLATE.replace("{context}", context_text)

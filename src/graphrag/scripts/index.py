@@ -10,11 +10,13 @@ Usage:
 from __future__ import annotations
 
 import sys
+import time
+from dataclasses import dataclass, field
 from typing import Optional
 
 import typer
 from rich.console import Console
-from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
+from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn, TimeElapsedColumn
 from rich.table import Table
 
 from graphrag.config import settings
@@ -28,6 +30,26 @@ from graphrag.neo4j_client import get_session, delete_document, compute_related_
 
 app = typer.Typer(help="GraphRAG indexer for Paperless-ngx documents")
 console = Console()
+
+
+@dataclass
+class _IndexResult:
+    status: str                          # 'indexed', 'skipped:<reason>', 'error:<msg>'
+    chunk_count: int = 0
+    entity_count: int = 0
+    text_source: str = "paperless"
+    timings: dict[str, float] = field(default_factory=dict)   # step → seconds
+
+    @property
+    def total_time(self) -> float:
+        return sum(self.timings.values())
+
+
+def _fmt(seconds: float) -> str:
+    """Format a duration: ms below 1 s, else s with one decimal."""
+    if seconds < 1:
+        return f"{seconds * 1000:.0f}ms"
+    return f"{seconds:.1f}s"
 
 
 # ---------------------------------------------------------------------------
@@ -49,21 +71,26 @@ def _index_document(
     tag_map: dict[int, str],
     corr_map: dict[int, str],
     dtype_map: dict[int, str],
-) -> str:
+) -> _IndexResult:
     """
-    Index a single document. Returns a status string: 'indexed', 'skipped', or 'error:<msg>'.
+    Index a single document. Returns an _IndexResult with status, counts, and per-step timings.
     """
+    result = _IndexResult(status="indexed")
     try:
+        # Step 1: fetch document
+        t0 = time.perf_counter()
         doc = client.get_document(doc_id)
-        paperless_text = doc.content
+        result.timings["fetch"] = time.perf_counter() - t0
 
+        paperless_text = doc.content
         text = paperless_text
         text_source = "paperless"
         p_score = text_quality_score(paperless_text)
         o_score: float | None = None
 
-        # --- Optional vision OCR ---
+        # Step 2: optional vision OCR
         if settings.ocr_enabled:
+            t0 = time.perf_counter()
             try:
                 pdf_bytes = client.download_pdf(doc_id)
                 ocr_text = ocr_document(pdf_bytes)
@@ -74,31 +101,45 @@ def _index_document(
                         min_gain=settings.ocr_min_quality_gain,
                     )
             except Exception as ocr_err:
-                # OCR failure is non-fatal; fall back to Paperless text
                 console.print(
                     f"[yellow]  OCR failed for doc {doc_id}, using Paperless text: {ocr_err}[/yellow]"
                 )
+            result.timings["ocr"] = time.perf_counter() - t0
+
+        result.text_source = text_source
 
         if not text.strip():
-            return "skipped:no_content"
+            result.status = "skipped:no_content"
+            return result
 
-        # Chunk the document
+        # Step 3: chunking
+        t0 = time.perf_counter()
         chunks = chunk_text(text)
+        result.timings["chunk"] = time.perf_counter() - t0
+        result.chunk_count = len(chunks)
+
         if not chunks:
-            return "skipped:no_chunks"
+            result.status = "skipped:no_chunks"
+            return result
 
-        # Generate embeddings for all chunks in one batch
+        # Step 4: embeddings
+        t0 = time.perf_counter()
         embeddings = embed_texts(chunks)
+        result.timings["embed"] = time.perf_counter() - t0
 
-        # Extract entities
+        # Step 5: entity extraction
+        t0 = time.perf_counter()
         entities = extract_entities(text, doc.title)
+        result.timings["entities"] = time.perf_counter() - t0
+        result.entity_count = len(entities)
 
         # Resolve metadata
         tag_names = [tag_map.get(tid, f"tag:{tid}") for tid in doc.tag_ids]
         correspondent = corr_map.get(doc.correspondent_id, "") if doc.correspondent_id else ""
         doc_type = dtype_map.get(doc.document_type_id, "") if doc.document_type_id else ""
 
-        # Write to Neo4j
+        # Step 6: write to Neo4j
+        t0 = time.perf_counter()
         _write_to_neo4j(
             doc, chunks, embeddings, entities,
             tag_names, correspondent, doc_type,
@@ -106,10 +147,13 @@ def _index_document(
             paperless_score=p_score,
             ocr_score=o_score,
         )
-        return "indexed"
+        result.timings["neo4j"] = time.perf_counter() - t0
+
+        return result
 
     except Exception as exc:
-        return f"error:{exc}"
+        result.status = f"error:{exc}"
+        return result
 
 
 def _write_to_neo4j(
@@ -124,101 +168,146 @@ def _write_to_neo4j(
     paperless_score: float | None = None,
     ocr_score: float | None = None,
 ) -> None:
-    """Write document, chunks, entities, and relationships to Neo4j."""
-    with get_session() as session:
-        # Upsert Document node
-        doc_url = f"{settings.paperless_url.rstrip('/')}/documents/{doc.id}/details"
-        session.run("""
-            MERGE (d:Document {paperless_id: $pid})
-            SET d.title = $title,
-                d.created = $created,
-                d.added = $added,
-                d.modified = $modified,
-                d.page_count = $page_count,
-                d.url = $url,
-                d.text_source = $text_source,
-                d.paperless_quality = $paperless_score,
-                d.ocr_quality = $ocr_score
-        """, pid=doc.id, title=doc.title, created=doc.created,
-             added=doc.added, modified=doc.modified, page_count=doc.page_count,
-             url=doc_url,
-             text_source=text_source,
-             paperless_score=paperless_score,
-             ocr_score=ocr_score)
+    """Write document, chunks, entities, and relationships to Neo4j.
 
-        # Create Chunk nodes
-        for i, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
-            session.run("""
+    All writes run inside a single explicit write transaction to minimise
+    round-trips. Loops that previously issued one query per chunk / per tag
+    are replaced with UNWIND-based batch queries.
+    """
+    doc_url = f"{settings.paperless_url.rstrip('/')}/documents/{doc.id}/details"
+
+    # Pre-compute chunk→entity pairs in Python (cheap) so the Cypher can
+    # handle all chunk-entity links in one batched UNWIND query.
+    entity_data = [{"name": e.name, "type": e.type} for e in entities]
+    chunk_entity_pairs: list[dict] = []
+    if entity_data:
+        for i, chunk in enumerate(chunks):
+            chunk_lower = chunk.lower()
+            for e in entities:
+                if e.name.lower() in chunk_lower:
+                    chunk_entity_pairs.append({
+                        "chunk_id": f"{doc.id}_{i}",
+                        "name": e.name,
+                        "type": e.type,
+                    })
+
+    chunk_rows = [
+        {"chunk_id": f"{doc.id}_{i}", "text": chunk, "pos": i, "embedding": emb}
+        for i, (chunk, emb) in enumerate(zip(chunks, embeddings))
+    ]
+
+    with get_session() as session:
+        with session.begin_transaction() as tx:
+            # 1. Upsert Document node
+            tx.run("""
+                MERGE (d:Document {paperless_id: $pid})
+                SET d.title = $title,
+                    d.created = $created,
+                    d.added = $added,
+                    d.modified = $modified,
+                    d.page_count = $page_count,
+                    d.url = $url,
+                    d.text_source = $text_source,
+                    d.paperless_quality = $paperless_score,
+                    d.ocr_quality = $ocr_score
+            """, pid=doc.id, title=doc.title, created=doc.created,
+                 added=doc.added, modified=doc.modified, page_count=doc.page_count,
+                 url=doc_url, text_source=text_source,
+                 paperless_score=paperless_score, ocr_score=ocr_score)
+
+            # 2. Batch-create all Chunk nodes and HAS_CHUNK edges in one query
+            tx.run("""
                 MATCH (d:Document {paperless_id: $pid})
+                UNWIND $chunks AS row
                 CREATE (c:Chunk {
-                    id: $chunk_id,
+                    id: row.chunk_id,
                     document_id: $pid,
-                    text: $text,
-                    position: $pos,
-                    embedding: $embedding
+                    text: row.text,
+                    position: row.pos,
+                    embedding: row.embedding
                 })
                 CREATE (d)-[:HAS_CHUNK]->(c)
-            """, pid=doc.id, chunk_id=f"{doc.id}_{i}", text=chunk,
-                 pos=i, embedding=embedding)
+            """, pid=doc.id, chunks=chunk_rows)
 
-        # Upsert Tags and link
-        for tag_name in tag_names:
-            if not tag_name:
-                continue
-            session.run("""
-                MATCH (d:Document {paperless_id: $pid})
-                MERGE (t:Tag {name: $name})
-                MERGE (d)-[:TAGGED_WITH]->(t)
-            """, pid=doc.id, name=tag_name)
+            # 3. Batch-upsert all Tags and TAGGED_WITH edges in one query
+            active_tags = [t for t in tag_names if t]
+            if active_tags:
+                tx.run("""
+                    MATCH (d:Document {paperless_id: $pid})
+                    UNWIND $tags AS tag_name
+                    MERGE (t:Tag {name: tag_name})
+                    MERGE (d)-[:TAGGED_WITH]->(t)
+                """, pid=doc.id, tags=active_tags)
 
-        # Upsert Correspondent and link
-        if correspondent:
-            session.run("""
-                MATCH (d:Document {paperless_id: $pid})
-                MERGE (c:Correspondent {name: $name})
-                MERGE (d)-[:FROM]->(c)
-            """, pid=doc.id, name=correspondent)
+            # 4. Upsert Correspondent
+            if correspondent:
+                tx.run("""
+                    MATCH (d:Document {paperless_id: $pid})
+                    MERGE (c:Correspondent {name: $name})
+                    MERGE (d)-[:FROM]->(c)
+                """, pid=doc.id, name=correspondent)
 
-        # Upsert DocumentType and link
-        if doc_type:
-            session.run("""
-                MATCH (d:Document {paperless_id: $pid})
-                MERGE (dt:DocumentType {name: $name})
-                MERGE (d)-[:IS_TYPE]->(dt)
-            """, pid=doc.id, name=doc_type)
+            # 5. Upsert DocumentType
+            if doc_type:
+                tx.run("""
+                    MATCH (d:Document {paperless_id: $pid})
+                    MERGE (dt:DocumentType {name: $name})
+                    MERGE (d)-[:IS_TYPE]->(dt)
+                """, pid=doc.id, name=doc_type)
 
-        # Upsert Entity nodes and link to Document + Chunks
-        entity_data = [{"name": e.name, "type": e.type} for e in entities]
+            # 6. Batch-upsert Entity nodes and Document→Entity MENTIONS edges
+            if entity_data:
+                tx.run("""
+                    MATCH (d:Document {paperless_id: $pid})
+                    UNWIND $entities AS ent
+                    MERGE (e:Entity {name: ent.name, type: ent.type})
+                    MERGE (d)-[:MENTIONS]->(e)
+                """, pid=doc.id, entities=entity_data)
 
-        if entity_data:
-            # Link entities to the document
-            session.run("""
-                MATCH (d:Document {paperless_id: $pid})
-                UNWIND $entities AS ent
-                MERGE (e:Entity {name: ent.name, type: ent.type})
-                MERGE (d)-[:MENTIONS]->(e)
-            """, pid=doc.id, entities=entity_data)
+            # 7. Batch-create all Chunk→Entity MENTIONS edges in one query
+            if chunk_entity_pairs:
+                tx.run("""
+                    UNWIND $pairs AS pair
+                    MATCH (c:Chunk {id: pair.chunk_id})
+                    MATCH (e:Entity {name: pair.name, type: pair.type})
+                    MERGE (c)-[:MENTIONS]->(e)
+                """, pairs=chunk_entity_pairs)
 
-            # Link entities to the chunks that mention them (heuristic: any chunk containing entity name)
-            for i, chunk in enumerate(chunks):
-                chunk_lower = chunk.lower()
-                chunk_entities = [
-                    {"name": e.name, "type": e.type}
-                    for e in entities
-                    if e.name.lower() in chunk_lower
-                ]
-                if chunk_entities:
-                    session.run("""
-                        MATCH (c:Chunk {id: $chunk_id})
-                        UNWIND $entities AS ent
-                        MATCH (e:Entity {name: ent.name, type: ent.type})
-                        MERGE (c)-[:MENTIONS]->(e)
-                    """, chunk_id=f"{doc.id}_{i}", entities=chunk_entities)
+            tx.commit()
 
 
 # ---------------------------------------------------------------------------
 # CLI commands
 # ---------------------------------------------------------------------------
+
+def _print_doc_summary(doc_id: int, title: str, res: _IndexResult) -> None:
+    """Print a compact one-line timing summary for a processed document."""
+    if res.status == "indexed":
+        parts = [f"fetch {_fmt(res.timings.get('fetch', 0))}"]
+        if "ocr" in res.timings:
+            parts.append(f"ocr {_fmt(res.timings['ocr'])} [{res.text_source}]")
+        parts.append(f"chunk {_fmt(res.timings.get('chunk', 0))} ({res.chunk_count})")
+        parts.append(f"embed {_fmt(res.timings.get('embed', 0))}")
+        parts.append(f"entities {_fmt(res.timings.get('entities', 0))} ({res.entity_count})")
+        parts.append(f"neo4j {_fmt(res.timings.get('neo4j', 0))}")
+        detail = " | ".join(parts)
+        console.print(
+            f"  [dim]#{doc_id}[/dim] [cyan]{title[:45]}[/cyan]  "
+            f"[green]✓[/green] [dim]{detail}[/dim]  "
+            f"[bold]{_fmt(res.total_time)}[/bold]"
+        )
+    elif res.status.startswith("skipped"):
+        reason = res.status.split(":", 1)[1]
+        console.print(
+            f"  [dim]#{doc_id}[/dim] [cyan]{title[:45]}[/cyan]  "
+            f"[yellow]⊘ skipped ({reason})[/yellow]"
+        )
+    else:
+        console.print(
+            f"  [dim]#{doc_id}[/dim] [cyan]{title[:45]}[/cyan]  "
+            f"[red]✗ {res.status}[/red]"
+        )
+
 
 @app.command()
 def all(
@@ -228,12 +317,16 @@ def all(
     client = PaperlessClient()
 
     console.print("[bold]Loading Paperless metadata...[/bold]")
+    t0 = time.perf_counter()
     tag_map = client.get_tags()
     corr_map = client.get_correspondents()
     dtype_map = client.get_document_types()
     total = client.get_document_count()
-
-    console.print(f"Found [bold]{total}[/bold] documents to index.")
+    console.print(
+        f"Found [bold]{total}[/bold] documents  "
+        f"[dim]({len(tag_map)} tags, {len(corr_map)} correspondents, "
+        f"{len(dtype_map)} types — {_fmt(time.perf_counter() - t0)})[/dim]"
+    )
 
     stats = {"indexed": 0, "skipped": 0, "errors": 0}
 
@@ -242,30 +335,34 @@ def all(
         TextColumn("[progress.description]{task.description}"),
         BarColumn(),
         TaskProgressColumn(),
+        TimeElapsedColumn(),
         console=console,
     ) as progress:
         task = progress.add_task("Indexing...", total=total)
 
         for doc in client.iter_documents(page_size=batch_size):
-            # Remove existing data for this document before re-indexing
             delete_document(doc.id)
-
             progress.update(task, description=f"[cyan]{doc.title[:50]}[/cyan]")
-            status = _index_document(doc.id, client, tag_map, corr_map, dtype_map)
 
-            if status == "indexed":
+            res = _index_document(doc.id, client, tag_map, corr_map, dtype_map)
+            _print_doc_summary(doc.id, doc.title, res)
+
+            if res.status == "indexed":
                 stats["indexed"] += 1
-            elif status.startswith("skipped"):
+            elif res.status.startswith("skipped"):
                 stats["skipped"] += 1
             else:
                 stats["errors"] += 1
-                console.print(f"[red]Error on doc {doc.id}: {status}[/red]")
 
             progress.advance(task)
 
     console.print("\n[bold]Computing document relationships...[/bold]")
+    t0 = time.perf_counter()
     related_count = compute_related_documents(min_shared_entities=3)
-    console.print(f"Created/updated [bold]{related_count}[/bold] RELATED_TO relationships.")
+    console.print(
+        f"Created/updated [bold]{related_count}[/bold] RELATED_TO relationships  "
+        f"[dim]({_fmt(time.perf_counter() - t0)})[/dim]"
+    )
 
     console.print("\n[bold green]Indexing complete![/bold green]")
     console.print(f"  Indexed:  {stats['indexed']}")
@@ -282,10 +379,15 @@ def update(
     client = PaperlessClient()
 
     console.print("[bold]Loading indexed document state...[/bold]")
+    t0 = time.perf_counter()
     indexed = _get_indexed_modifications()
     tag_map = client.get_tags()
     corr_map = client.get_correspondents()
     dtype_map = client.get_document_types()
+    console.print(
+        f"[dim]{len(indexed)} already indexed  "
+        f"({_fmt(time.perf_counter() - t0)})[/dim]"
+    )
 
     stats = {"indexed": 0, "skipped": 0, "errors": 0}
     processed = 0
@@ -293,6 +395,7 @@ def update(
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
+        TimeElapsedColumn(),
         console=console,
     ) as progress:
         task = progress.add_task("Scanning documents...", total=None)
@@ -301,33 +404,36 @@ def update(
             processed += 1
             existing_modified = indexed.get(doc.id)
 
-            # Skip if already indexed and not modified
             if existing_modified and existing_modified >= doc.modified:
                 stats["skipped"] += 1
+                progress.update(task, description=f"[dim]skip #{doc.id}[/dim]")
                 progress.advance(task)
                 continue
 
-            # Remove stale data if re-indexing
             if existing_modified:
                 delete_document(doc.id)
 
             progress.update(task, description=f"[cyan]{doc.title[:50]}[/cyan]")
-            status = _index_document(doc.id, client, tag_map, corr_map, dtype_map)
+            res = _index_document(doc.id, client, tag_map, corr_map, dtype_map)
+            _print_doc_summary(doc.id, doc.title, res)
 
-            if status == "indexed":
+            if res.status == "indexed":
                 stats["indexed"] += 1
-            elif status.startswith("skipped"):
+            elif res.status.startswith("skipped"):
                 stats["skipped"] += 1
             else:
                 stats["errors"] += 1
-                console.print(f"[red]Error on doc {doc.id}: {status}[/red]")
 
             progress.advance(task)
 
     if stats["indexed"] > 0:
         console.print("\n[bold]Computing document relationships...[/bold]")
+        t0 = time.perf_counter()
         related_count = compute_related_documents(min_shared_entities=3)
-        console.print(f"Created/updated [bold]{related_count}[/bold] RELATED_TO relationships.")
+        console.print(
+            f"Created/updated [bold]{related_count}[/bold] RELATED_TO relationships  "
+            f"[dim]({_fmt(time.perf_counter() - t0)})[/dim]"
+        )
 
     console.print("\n[bold green]Update complete![/bold green]")
     console.print(f"  Scanned:  {processed}")
@@ -343,21 +449,57 @@ def document(
 ):
     """Index a single document by its Paperless ID."""
     client = PaperlessClient()
+
+    t0 = time.perf_counter()
     tag_map = client.get_tags()
     corr_map = client.get_correspondents()
     dtype_map = client.get_document_types()
+    console.print(
+        f"[bold]Indexing document #{doc_id}[/bold]  "
+        f"[dim](metadata loaded in {_fmt(time.perf_counter() - t0)})[/dim]"
+    )
 
-    console.print(f"Indexing document [bold]{doc_id}[/bold]...")
     delete_document(doc_id)
-    status = _index_document(doc_id, client, tag_map, corr_map, dtype_map)
+    res = _index_document(doc_id, client, tag_map, corr_map, dtype_map)
 
-    if status == "indexed":
-        console.print("[green]Successfully indexed.[/green]")
+    # Verbose step-by-step breakdown
+    step_labels = {
+        "fetch":    "Fetch document",
+        "ocr":      "Vision OCR",
+        "chunk":    "Chunking",
+        "embed":    "Embeddings",
+        "entities": "Entity extraction",
+        "neo4j":    "Write to Neo4j",
+    }
+    for step, label in step_labels.items():
+        if step not in res.timings:
+            continue
+        t = res.timings[step]
+        detail = ""
+        if step == "chunk":
+            detail = f"  ({res.chunk_count} chunks)"
+        elif step == "embed":
+            detail = f"  ({res.chunk_count} vectors)"
+        elif step == "entities":
+            detail = f"  ({res.entity_count} entities)"
+        elif step == "ocr":
+            detail = f"  → {res.text_source}"
+        console.print(f"  [green]✓[/green] {label:<22} [bold]{_fmt(t)}[/bold]{detail}")
+
+    console.print(f"  {'':22} [dim]──────[/dim]")
+    console.print(f"  {'Total':22} [bold]{_fmt(res.total_time)}[/bold]")
+
+    if res.status == "indexed":
+        console.print("\n[bold]Computing document relationships...[/bold]")
+        t0 = time.perf_counter()
         compute_related_documents(min_shared_entities=3)
-    elif status.startswith("skipped"):
-        console.print(f"[yellow]Skipped: {status}[/yellow]")
+        console.print(f"[dim]({_fmt(time.perf_counter() - t0)})[/dim]")
+        console.print("\n[bold green]Successfully indexed.[/bold green]")
+    elif res.status.startswith("skipped"):
+        reason = res.status.split(":", 1)[1]
+        console.print(f"\n[yellow]Skipped: {reason}[/yellow]")
     else:
-        console.print(f"[red]Error: {status}[/red]")
+        console.print(f"\n[red]Error: {res.status}[/red]")
         sys.exit(1)
 
     close_driver()

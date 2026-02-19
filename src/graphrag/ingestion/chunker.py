@@ -36,8 +36,13 @@ def chunk_text(
     if not text or not text.strip():
         return []
 
-    chunk_size = chunk_size or settings.chunk_size
-    overlap = overlap or settings.chunk_overlap
+    chunk_size = chunk_size if chunk_size is not None else settings.chunk_size
+    overlap = overlap if overlap is not None else settings.chunk_overlap
+
+    if overlap >= chunk_size:
+        raise ValueError(
+            f"chunk_overlap ({overlap}) must be less than chunk_size ({chunk_size})"
+        )
 
     enc = _get_encoder()
     tokens = enc.encode(text)

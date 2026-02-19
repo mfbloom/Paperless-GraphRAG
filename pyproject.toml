@@ -35,8 +35,15 @@ allow-direct-references = true
 [tool.hatch.build.targets.wheel]
 packages = ["src/graphrag"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
 [dependency-groups]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
+    "pytest-mock>=3.14",
+    "respx>=0.22",
+    "testcontainers[neo4j]>=4.0",
 ]
