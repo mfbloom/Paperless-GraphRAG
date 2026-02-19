@@ -138,7 +138,7 @@ async def _stream_ollama(
     }
     yield f"data: {json.dumps(opening)}\n\n"
 
-    async with httpx.AsyncClient(timeout=300) as client:
+    async with httpx.AsyncClient(timeout=settings.ollama_chat_timeout) as client:
         async with client.stream("POST", url, json=payload) as response:
             response.raise_for_status()
             async for line in response.aiter_lines():
@@ -181,7 +181,7 @@ async def _call_ollama(
     if max_tokens:
         payload["options"]["num_predict"] = max_tokens
 
-    async with httpx.AsyncClient(timeout=300) as client:
+    async with httpx.AsyncClient(timeout=settings.ollama_chat_timeout) as client:
         response = await client.post(url, json=payload)
         response.raise_for_status()
         data = response.json()

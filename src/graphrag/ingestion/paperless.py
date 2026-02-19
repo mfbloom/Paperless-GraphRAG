@@ -34,7 +34,7 @@ class PaperlessClient:
 
     def _get(self, path: str, params: dict | None = None) -> dict:
         url = f"{self._base}{path}"
-        with httpx.Client(headers=self._headers, timeout=30) as client:
+        with httpx.Client(headers=self._headers, timeout=settings.paperless_timeout) as client:
             response = client.get(url, params=params)
             response.raise_for_status()
             return response.json()
@@ -151,7 +151,7 @@ class PaperlessClient:
         headers = {"Authorization": f"Token {settings.paperless_token}"}
         with httpx.Client(
             headers=headers,
-            timeout=120,
+            timeout=settings.paperless_download_timeout,
             follow_redirects=True,
         ) as client:
             response = client.get(url)

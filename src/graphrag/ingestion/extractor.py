@@ -119,7 +119,7 @@ Return ONLY a JSON array of objects with "name" and "type" keys. No explanation.
     }
 
     try:
-        with httpx.Client(timeout=60) as client:
+        with httpx.Client(timeout=settings.ollama_extract_timeout) as client:
             response = client.post(url, json=payload)
             response.raise_for_status()
             data = response.json()

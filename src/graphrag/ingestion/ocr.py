@@ -150,7 +150,7 @@ def _ocr_page(image_b64: str) -> str:
         "options": {"temperature": 0},
     }
 
-    with httpx.Client(timeout=120) as client:
+    with httpx.Client(timeout=settings.ollama_ocr_timeout) as client:
         response = client.post(url, json=payload)
         response.raise_for_status()
         data = response.json()

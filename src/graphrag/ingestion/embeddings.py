@@ -29,7 +29,7 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
         "input": texts,
     }
 
-    with httpx.Client(timeout=120) as client:
+    with httpx.Client(timeout=settings.ollama_embed_timeout) as client:
         response = client.post(url, json=payload)
         response.raise_for_status()
         data = response.json()

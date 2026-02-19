@@ -24,6 +24,7 @@ graphrag-server = "graphrag.api.server:main"
 graphrag-index = "graphrag.scripts.index:app"
 graphrag-setup = "graphrag.scripts.setup_neo4j:main"
 graphrag-chat = "graphrag.scripts.chat:app"
+graphrag-explore = "graphrag.scripts.explore:app"
 
 [build-system]
 requires = ["hatchling"]

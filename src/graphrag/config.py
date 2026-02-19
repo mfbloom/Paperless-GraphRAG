@@ -41,5 +41,13 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8080
 
+    # Timeouts (seconds)
+    paperless_timeout: int = 30        # Paperless API calls (fetch doc, tags, metadata)
+    paperless_download_timeout: int = 120  # PDF/image file download
+    ollama_embed_timeout: int = 120    # Embedding generation
+    ollama_extract_timeout: int = 60   # Entity enrichment LLM call
+    ollama_ocr_timeout: int = 120      # Vision OCR per page
+    ollama_chat_timeout: int = 300     # Chat completions (streaming + non-streaming)
+
 
 settings = Settings()
