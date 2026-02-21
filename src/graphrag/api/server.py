@@ -12,6 +12,7 @@ import uvicorn
 from fastapi import FastAPI
 
 from graphrag.api.routes import router
+from graphrag.api.webhook import router as webhook_router
 from graphrag.config import settings
 from graphrag.neo4j_client import get_driver, close_driver
 
@@ -34,6 +35,7 @@ app = FastAPI(
 )
 
 app.include_router(router)
+app.include_router(webhook_router)
 
 
 @app.get("/health")

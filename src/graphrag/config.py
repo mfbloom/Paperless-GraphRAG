@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8080
 
+    # Webhook
+    webhook_secret: str = ""  # If set, requests must supply: Authorization: Bearer <secret>
+
     # Timeouts (seconds)
     paperless_timeout: int = 30        # Paperless API calls (fetch doc, tags, metadata)
     paperless_download_timeout: int = 120  # PDF/image file download
