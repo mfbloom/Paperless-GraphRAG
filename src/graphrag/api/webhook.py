@@ -1,4 +1,5 @@
 import logging
+import re
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, status
@@ -10,11 +11,20 @@ from graphrag.ingestion.indexer import index_single_document
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
+_DOC_ID_RE = re.compile(r"/documents/(\d+)")
+
 
 class PaperlessWebhookPayload(BaseModel):
-    document_id: int
+    doc_url: str                           # e.g. http://paperless/documents/42/details
     type: Optional[str] = None            # "document_added", "document_updated", …
     document_title: Optional[str] = None  # informational only
+
+    @property
+    def document_id(self) -> int:
+        m = _DOC_ID_RE.search(self.doc_url)
+        if not m:
+            raise ValueError(f"Cannot extract document ID from doc_url: {self.doc_url!r}")
+        return int(m.group(1))
 
 
 def _verify_secret(authorization: Optional[str] = Header(default=None)) -> None:
@@ -51,6 +61,10 @@ async def paperless_webhook(
     background_tasks: BackgroundTasks,
 ) -> dict:
     """Receive Paperless-ngx webhook; queue background indexing. Returns 202 immediately."""
-    logger.info("Webhook received: document_id=%d type=%s", payload.document_id, payload.type)
-    background_tasks.add_task(_run_indexing, payload.document_id)
-    return {"accepted": True, "document_id": payload.document_id}
+    try:
+        doc_id = payload.document_id
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    logger.info("Webhook received: document_id=%d type=%s url=%s", doc_id, payload.type, payload.doc_url)
+    background_tasks.add_task(_run_indexing, doc_id)
+    return {"accepted": True, "document_id": doc_id}

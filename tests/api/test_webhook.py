@@ -35,7 +35,7 @@ def client(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_webhook_accepts_minimal_payload(client):
-    resp = client.post("/webhook/paperless", json={"document_id": 42})
+    resp = client.post("/webhook/paperless", json={"doc_url": "http://paperless/documents/42/details"})
     assert resp.status_code == 202
     data = resp.json()
     assert data["accepted"] is True
@@ -44,7 +44,7 @@ def test_webhook_accepts_minimal_payload(client):
 
 def test_webhook_accepts_full_payload(client):
     resp = client.post("/webhook/paperless", json={
-        "document_id": 7,
+        "doc_url": "http://paperless/documents/7/details",
         "type": "document_added",
         "document_title": "Invoice 2024",
     })
@@ -52,13 +52,14 @@ def test_webhook_accepts_full_payload(client):
     assert resp.json()["document_id"] == 7
 
 
-def test_webhook_missing_document_id(client):
+def test_webhook_missing_doc_url(client):
     resp = client.post("/webhook/paperless", json={"type": "document_added"})
     assert resp.status_code == 422
 
 
-def test_webhook_wrong_type_for_document_id(client):
-    resp = client.post("/webhook/paperless", json={"document_id": "not-a-number"})
+def test_webhook_doc_url_without_document_id(client):
+    """A doc_url that contains no /documents/<id> segment returns 422."""
+    resp = client.post("/webhook/paperless", json={"doc_url": "http://paperless/api/other/"})
     assert resp.status_code == 422
 
 
@@ -72,7 +73,7 @@ def test_webhook_no_secret_open_access(monkeypatch):
     monkeypatch.setattr("graphrag.api.webhook.settings.webhook_secret", "")
     app = make_app()
     with TestClient(app) as c:
-        resp = c.post("/webhook/paperless", json={"document_id": 1})
+        resp = c.post("/webhook/paperless", json={"doc_url": "http://paperless/documents/1/details"})
     assert resp.status_code == 202
 
 
@@ -82,7 +83,7 @@ def test_webhook_secret_required_missing_header(monkeypatch):
     monkeypatch.setattr("graphrag.api.webhook.settings.webhook_secret", "s3cr3t")
     app = make_app()
     with TestClient(app) as c:
-        resp = c.post("/webhook/paperless", json={"document_id": 1})
+        resp = c.post("/webhook/paperless", json={"doc_url": "http://paperless/documents/1/details"})
     assert resp.status_code == 401
 
 
@@ -94,7 +95,7 @@ def test_webhook_secret_required_wrong_token(monkeypatch):
     with TestClient(app) as c:
         resp = c.post(
             "/webhook/paperless",
-            json={"document_id": 1},
+            json={"doc_url": "http://paperless/documents/1/details"},
             headers={"Authorization": "Bearer wrongtoken"},
         )
     assert resp.status_code == 401
@@ -108,7 +109,7 @@ def test_webhook_secret_correct_token(monkeypatch):
     with TestClient(app) as c:
         resp = c.post(
             "/webhook/paperless",
-            json={"document_id": 99},
+            json={"doc_url": "http://paperless/documents/99/details"},
             headers={"Authorization": "Bearer s3cr3t"},
         )
     assert resp.status_code == 202
