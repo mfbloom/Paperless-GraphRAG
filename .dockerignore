@@ -1,0 +1,32 @@
+# Version control
+.git/
+.gitignore
+
+# Secrets — never bake into the image
+.env
+.env.*
+!.env.example
+
+# Tests
+tests/
+.pytest_cache/
+
+# Linter / type-checker caches
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environment and build artefacts
+.venv/
+dist/
+build/
+*.egg-info/
+
+# Python bytecode
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+
+# Docker files themselves (not needed in build context)
+Dockerfile
+docker-compose.yml
+.dockerignore

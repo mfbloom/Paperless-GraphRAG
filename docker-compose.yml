@@ -1,0 +1,25 @@
+services:
+  server:
+    build: .
+    image: graphrag:latest
+    env_file: .env
+    ports:
+      - "${API_PORT:-8080}:${API_PORT:-8080}"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:${API_PORT:-8080}/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+# Neo4j, Ollama, and Paperless-ngx are external services configured via .env.
+#
+# Run one-off commands with:
+#   docker compose run --rm server graphrag-setup
+#   docker compose run --rm server graphrag-index all
+#   docker compose run --rm server graphrag-index update
+#   docker compose run --rm server graphrag-index document 42
+#   docker compose run --rm server graphrag-index stats
+#   docker compose run --rm server graphrag-chat
+#   docker compose run --rm server graphrag-explore
